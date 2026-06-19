@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-deploy
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      # 镜像拉取密钥
+      imagePullSecrets:
+      - name: swr-pull-secret
+      containers:
+      - name: backend
+        # 私有镜像地址
+        image: swr.cn-southwest-2.myhuaweicloud.com/panyq/backend:v1
+        # 资源请求与限制
+        resources:
+          limits:
+            cpu: 1000m
+            memory: 512Mi
+          requests:
+            cpu: 300m
+            memory: 256Mi
+        # 从ConfigMap注入Redis地址、端口
+        env:
+        - name: REDIS_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: redis-cfg
+              key: REDIS_HOST
+        - name: REDIS_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: redis-cfg
+              key: REDIS_PORT
+        # 从Secret注入Redis密码
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: redis-pwd
+              key: password
+        ports:
+        - containerPort: 5000

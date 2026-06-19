@@ -1,0 +1,168 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+env:
+  REGION: cn-southwest-2
+  ORG: panyq
+  BACKEND_IMAGE: backend
+  FRONTEND_IMAGE: frontend
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ---------- 创建后端源码文件 ----------
+      - name: Create backend source files
+        run: |
+          mkdir -p backend
+          cat > backend/requirements.txt << 'EOF'
+          flask==3.0.0
+          redis==5.0.1
+          EOF
+          cat > backend/app.py << 'EOF'
+          import os
+          import redis
+          from flask import Flask, jsonify
+
+          app = Flask(__name__)
+          redis_host = os.getenv('REDIS_HOST', 'redis-svc')
+          redis_port = os.getenv('REDIS_PORT', 6379)
+          redis_password = os.getenv('REDIS_PASSWORD', '')
+          if redis_password:
+              redis_client = redis.Redis(host=redis_host, port=redis_port, password=redis_password, decode_responses=True)
+          else:
+              redis_client = redis.Redis(host=redis_host, port=redis_port, decode_responses=True)
+
+          @app.route('/api/ping', methods=['GET'])
+          def ping():
+              return jsonify({"status": "ok", "service": "backend"})
+
+          if __name__ == '__main__':
+              app.run(host='0.0.0.0', port=5000)
+          EOF
+
+      # ---------- 创建前端源码文件 ----------
+      - name: Create frontend source files
+        run: |
+          mkdir -p frontend/static
+          cat > frontend/nginx.conf << 'EOF'
+          server {
+              listen 80;
+              server_name localhost;
+              location / {
+                  root /usr/share/nginx/html;
+                  index index.html;
+              }
+              location /api/ {
+                  proxy_pass http://backend-svc:5000/;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+              }
+          }
+          EOF
+          cat > frontend/static/index.html << 'EOF'
+          <!DOCTYPE html>
+          <html>
+          <head><title>Cloud Computing Lab</title></head>
+          <body>
+              <h1>CI/CD Demo</h1>
+              <p>Student ID: 2024xxxxxx</p>
+              <p>Name: Zhang San</p>
+          </body>
+          </html>
+          EOF
+
+      # ---------- 创建正确的 Dockerfile ----------
+      - name: Create backend Dockerfile
+        run: |
+          cat > backend/Dockerfile.backend << 'EOF'
+          FROM python:3.11-slim AS builder
+          WORKDIR /build
+          COPY requirements.txt .
+          RUN pip install --no-cache-dir -r requirements.txt --target /build/packages
+          FROM python:3.11-slim
+          WORKDIR /app
+          COPY --from=builder /build/packages /app/packages
+          COPY app.py .
+          ENV PYTHONPATH=/app/packages
+          EXPOSE 5000
+          CMD ["python", "app.py"]
+          EOF
+
+      - name: Create frontend Dockerfile
+        run: |
+          cat > frontend/Dockerfile.frontend << 'EOF'
+          FROM nginx:1.25-alpine
+          COPY nginx.conf /etc/nginx/conf.d/default.conf
+          COPY static /usr/share/nginx/html
+          EXPOSE 80
+          CMD ["nginx", "-g", "daemon off;"]
+          EOF
+
+      # ---------- Base64 解码登录 SWR ----------
+      - name: Login to Huawei Cloud SWR
+        run: |
+          USERNAME=$(echo "${{ secrets.SWR_USERNAME_B64 }}" | base64 -d)
+          PASSWORD=$(echo "${{ secrets.SWR_PASSWORD_B64 }}" | base64 -d)
+          echo "$PASSWORD" | docker login -u "$USERNAME" --password-stdin "${{ secrets.SWR_REGISTRY }}"
+
+      # ---------- 构建并推送 ----------
+      - name: Build and push Backend
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile.backend
+          push: true
+          tags: |
+            ${{ secrets.SWR_REGISTRY }}/${{ env.ORG }}/${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+            ${{ secrets.SWR_REGISTRY }}/${{ env.ORG }}/${{ env.BACKEND_IMAGE }}:latest
+
+      - name: Build and push Frontend
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile.frontend
+          push: true
+          tags: |
+            ${{ secrets.SWR_REGISTRY }}/${{ env.ORG }}/${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
+            ${{ secrets.SWR_REGISTRY }}/${{ env.ORG }}/${{ env.FRONTEND_IMAGE }}:latest
+
+      # ---------- 部署到 CCE ----------
+      - name: Install kubectl
+        uses: steebchen/kubectl@v2.0.0
+        with:
+          config: ${{ secrets.KUBE_CONFIG }}
+          version: v1.27.0
+          command: version --client
+
+      - name: Update Backend Deployment
+        uses: steebchen/kubectl@v2.0.0
+        with:
+          config: ${{ secrets.KUBE_CONFIG }}
+          command: set image deployment/backend-deploy backend=${{ secrets.SWR_REGISTRY }}/${{ env.ORG }}/${{ env.BACKEND_IMAGE }}:${{ github.sha }} -n default
+
+      - name: Update Frontend Deployment
+        uses: steebchen/kubectl@v2.0.0
+        with:
+          config: ${{ secrets.KUBE_CONFIG }}
+          command: set image deployment/frontend-deploy frontend=${{ secrets.SWR_REGISTRY }}/${{ env.ORG }}/${{ env.FRONTEND_IMAGE }}:${{ github.sha }} -n default
+
+      - name: Verify Backend rollout
+        uses: steebchen/kubectl@v2.0.0
+        with:
+          config: ${{ secrets.KUBE_CONFIG }}
+          command: rollout status deployment/backend-deploy -n default
+
+      - name: Verify Frontend rollout
+        uses: steebchen/kubectl@v2.0.0
+        with:
+          config: ${{ secrets.KUBE_CONFIG }}
+          command: rollout status deployment/frontend-deploy -n default

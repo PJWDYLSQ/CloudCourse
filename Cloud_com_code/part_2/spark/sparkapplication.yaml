@@ -1,0 +1,29 @@
+apiVersion: sparkoperator.k8s.io/v1beta2
+kind: SparkApplication
+metadata:
+  name: spark-wordcount
+  namespace: default
+spec:
+  type: Python
+  pythonVersion: "3"
+  image: "swr.cn-southwest-2.myhuaweicloud.com/panyq/my-pyspark:3.3.0"
+  imagePullPolicy: IfNotPresent
+  sparkVersion: "3.3.0"
+  mode: cluster
+  mainApplicationFile: "local:///opt/spark/work-dir/wordcount.py"
+  driver:
+    cores: 1
+    memory: "512m"
+    serviceAccount: default
+    volumeMounts:
+    - name: script-volume
+      mountPath: /opt/spark/work-dir/wordcount.py
+      subPath: wordcount.py
+  executor:
+    instances: 2
+    cores: 1
+    memory: "1g"
+  volumes:
+  - name: script-volume
+    configMap:
+      name: wordcount-script
